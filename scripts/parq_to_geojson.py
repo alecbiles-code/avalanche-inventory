@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
+"""Convert the inventory GeoParquet files to GeoJSON for Tippecanoe.
+
+Usage: python scripts/parq_to_geojson.py DATA_DIR
+Writes <name>.geojson next to each <name>.parquet in DATA_DIR.
+"""
+import argparse
 from pathlib import Path
 import geopandas as gpd
-import pandas as pd
 import sys
 
-BASE_DIR = Path(r"C:\Users\User\Desktop\avalanche_project\data\processed")
 ASSUME_CRS = "EPSG:4326"
 
 PARQUET_FILES = [
@@ -77,8 +81,11 @@ def process_file(p):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("data_dir", type=Path, help="folder holding the GeoParquet files written by vectorize.py")
+    base_dir = parser.parse_args().data_dir
     for fname in PARQUET_FILES:
-        p = BASE_DIR / fname
+        p = base_dir / fname
         if not p.exists():
             print(f"WARNING: file not found: {p}", file=sys.stderr)
             continue
@@ -87,19 +94,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-
-
-
-'''
-####sIMPLIFY
-
-from pathlib import Path
-import geopandas as gpd
-import pandas as pd
-import 
-
-
-gdf['geometry'] = gdf.geometry.simplify(tolerance=0.0001)  # ~10m at this scale
-gdf.to_file(r'C:\Users\User\Desktop\avalanche_project\data\processed\avalanche_inventory.geojson', driver='GeoJSON')
-'''

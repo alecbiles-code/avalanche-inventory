@@ -1,8 +1,17 @@
+"""DuckDB spatial summaries of the GeoParquet inventory (counts, areas, 50 km radius of Dillon).
+
+Descriptive queries only; this is not an accuracy validation.
+
+Usage: python scripts/duck_pull.py DATA_DIR
+"""
+import argparse
 import duckdb
 import os
 
 # CONFIG
-DATA_DIR = r"C:\Users\User\Desktop\avalanche_project\data\processed"
+parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+parser.add_argument("data_dir", help="folder holding the GeoParquet files written by vectorize.py")
+DATA_DIR = parser.parse_args().data_dir
 
 PARQUET_FILES = {
     "all_seasons"       : os.path.join(DATA_DIR, "all_seasons.parquet"),
@@ -17,11 +26,20 @@ RADIUS_M         = 50000              # 50km
 
 #  INITIALIZEEE
 con = duckdb.connect()
-con.execute("INSTALL spatial;")
-con.execute("LOAD spatial;")
+# Great-circle (haversine) distance in metres from lat/lon in degrees.
+# Replaces ST_Distance_Sphere(ST_Point(lon, lat), ...): DuckDB spatial reads that
+# function's points as [lat, lon], so the original 50 km filter was distorted
+# (~38 km east-west, ~180 km north-south), and DuckDB 2.0 now refuses the call.
+con.execute("""
+    CREATE MACRO dist_m(lat1, lon1, lat2, lon2) AS
+        2 * 6371008.8 * asin(sqrt(
+            pow(sin(radians(lat2 - lat1) / 2), 2)
+            + cos(radians(lat1)) * cos(radians(lat2)) * pow(sin(radians(lon2 - lon1) / 2), 2)
+        ))
+""")
 
 print("=" * 60)
-print("DuckDB Avalanche Inventory — Spatial Query Validation")
+print("DuckDB Avalanche Inventory: spatial summary (descriptive, not accuracy validation)")
 print(f"Spatial filter: {RADIUS_M/1000:.0f}km radius from Dillon Reservoir")
 print(f"  ({DILLON_RESERVOIR[0]}°N, {abs(DILLON_RESERVOIR[1])}°W)")
 print("=" * 60)
@@ -56,15 +74,9 @@ for name, path in PARQUET_FILES.items():
             ROUND(Area_m2, 1)       AS area_m2,
             ROUND(centroid_lat, 5)  AS centroid_lat,
             ROUND(centroid_lon, 5)  AS centroid_lon,
-            ROUND(ST_Distance_Sphere(
-                ST_Point(centroid_lon, centroid_lat),
-                ST_Point({DILLON_RESERVOIR[1]}, {DILLON_RESERVOIR[0]})
-            ) / 1000, 2)            AS distance_km
+            ROUND(dist_m(centroid_lat, centroid_lon, {DILLON_RESERVOIR[0]}, {DILLON_RESERVOIR[1]}) / 1000, 2)            AS distance_km
         FROM read_parquet('{path}')
-        WHERE ST_Distance_Sphere(
-            ST_Point(centroid_lon, centroid_lat),
-            ST_Point({DILLON_RESERVOIR[1]}, {DILLON_RESERVOIR[0]})
-        ) <= {RADIUS_M}
+        WHERE dist_m(centroid_lat, centroid_lon, {DILLON_RESERVOIR[0]}, {DILLON_RESERVOIR[1]}) <= {RADIUS_M}
         ORDER BY distance_km ASC
     """).df()
     print(f"  {name}: {len(result)} features within {RADIUS_M/1000:.0f}km")
@@ -83,10 +95,7 @@ result = con.execute(f"""
         ROUND(AVG(Area_m2), 1)         AS avg_area_m2,
         ROUND(SUM(Area_m2) / 10000, 2) AS total_area_ha
     FROM read_parquet('{PARQUET_FILES["all_seasons"]}')
-    WHERE ST_Distance_Sphere(
-        ST_Point(centroid_lon, centroid_lat),
-        ST_Point({DILLON_RESERVOIR[1]}, {DILLON_RESERVOIR[0]})
-    ) <= {RADIUS_M}
+    WHERE dist_m(centroid_lat, centroid_lon, {DILLON_RESERVOIR[0]}, {DILLON_RESERVOIR[1]}) <= {RADIUS_M}
     GROUP BY season, confidence
     ORDER BY season, confidence
 """).df()
@@ -102,15 +111,9 @@ result = con.execute(f"""
         season,
         confidence,
         ROUND(Area_m2, 1)      AS area_m2,
-        ROUND(ST_Distance_Sphere(
-            ST_Point(centroid_lon, centroid_lat),
-            ST_Point({DILLON_RESERVOIR[1]}, {DILLON_RESERVOIR[0]})
-        ) / 1000, 2)           AS distance_km
+        ROUND(dist_m(centroid_lat, centroid_lon, {DILLON_RESERVOIR[0]}, {DILLON_RESERVOIR[1]}) / 1000, 2)           AS distance_km
     FROM read_parquet('{PARQUET_FILES["all_seasons"]}')
-    WHERE ST_Distance_Sphere(
-        ST_Point(centroid_lon, centroid_lat),
-        ST_Point({DILLON_RESERVOIR[1]}, {DILLON_RESERVOIR[0]})
-    ) <= {RADIUS_M}
+    WHERE dist_m(centroid_lat, centroid_lon, {DILLON_RESERVOIR[0]}, {DILLON_RESERVOIR[1]}) <= {RADIUS_M}
     ORDER BY Area_m2 DESC
     LIMIT 10
 """).df()
@@ -127,15 +130,9 @@ result = con.execute(f"""
         ROUND(Area_m2, 1)      AS area_m2,
         ROUND(centroid_lat, 5) AS centroid_lat,
         ROUND(centroid_lon, 5) AS centroid_lon,
-        ROUND(ST_Distance_Sphere(
-            ST_Point(centroid_lon, centroid_lat),
-            ST_Point({DILLON_RESERVOIR[1]}, {DILLON_RESERVOIR[0]})
-        ) / 1000, 2)           AS distance_km
+        ROUND(dist_m(centroid_lat, centroid_lon, {DILLON_RESERVOIR[0]}, {DILLON_RESERVOIR[1]}) / 1000, 2)           AS distance_km
     FROM read_parquet('{PARQUET_FILES["cross_season"]}')
-    WHERE ST_Distance_Sphere(
-        ST_Point(centroid_lon, centroid_lat),
-        ST_Point({DILLON_RESERVOIR[1]}, {DILLON_RESERVOIR[0]})
-    ) <= {RADIUS_M}
+    WHERE dist_m(centroid_lat, centroid_lon, {DILLON_RESERVOIR[0]}, {DILLON_RESERVOIR[1]}) <= {RADIUS_M}
     ORDER BY Area_m2 DESC
 """).df()
 

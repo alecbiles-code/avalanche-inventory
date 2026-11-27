@@ -1,10 +1,23 @@
+"""Standardize the hand-edited ArcGIS Pro shapefiles into GeoParquet.
+
+Input is the *_edit.shp polygons produced by the manual step (threshold, polygonize,
+assign `confidence` in ArcGIS Pro from the gee_processing.py rasters). This script does
+not vectorize or classify anything itself.
+
+Usage: python scripts/vectorize.py INPUT_DIR OUTPUT_DIR
+"""
+import argparse
 import geopandas as gpd
 import pandas as pd
 import os
 
-# CONFIG 
-INPUT_DIR  = r"C:\Users\User\Desktop\avalanche_project"
-OUTPUT_DIR = r"C:\Users\User\Desktop\avalanche_project\data\processed"
+# CONFIG
+parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+parser.add_argument("input_dir", help="folder holding the *_edit.shp files exported from ArcGIS Pro")
+parser.add_argument("output_dir", help="folder for the GeoParquet outputs (created if missing)")
+args = parser.parse_args()
+INPUT_DIR = args.input_dir
+OUTPUT_DIR = args.output_dir
 
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 

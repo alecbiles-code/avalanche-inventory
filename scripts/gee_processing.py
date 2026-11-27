@@ -1,13 +1,25 @@
 #!/usr/bin/env python3
 """
-SAR Avalanche Inventory v2 Colorado Front Range
+SAR Avalanche Inventory, Colorado Front Range. Google Earth Engine export script.
 
+Exports per-season anomaly rasters, the summer baseline, and cross-season and terrain
+reference rasters to Google Drive. Thresholding, polygonizing and confidence classes
+are NOT done here: they are a manual ArcGIS Pro step that produces the *_edit.shp
+files read by vectorize.py.
+
+v3 changes (not yet run; the published map comes from the v2 run):
+  - terrain flattening uses the per-pixel S1 'angle' band and a corrected sensor azimuth
+  - layover/shadow masked by local incidence angle
+  - persistence gate (n_hits >= min_hits) instead of a bare per-pixel max
+  - slope, water and forest (ESA WorldCover) masks applied in GEE
+Outputs are suffixed _v3 so they do not overwrite the v2 rasters.
 """
 
 #
 # 1. IMPORTS AND INITIALIZZATION
 # 
 import ee
+import math
 import sys
 
 ee.Initialize(project='alec-avalanche')
@@ -31,14 +43,37 @@ PARAMS = {
     'enl': 4.4,                     # Equivalent Number of looks for S1 GRD IW
     'speckle_kernel_radius': 1,     # pixels (1 is 3×3 window)
 
-    # Radar geometry for LIA computation
-    'radar_look_azimuth_deg': 283.0,
-    'ellipsoid_incidence_deg': 38.0,
+    # Radar geometry for LIA computation. The incidence angle now comes from the
+    # per-pixel Sentinel-1 'angle' band (it was a constant 38 deg in the published run).
+    # Azimuth measured from the ground TOWARD the satellite. A descending pass heads
+    # ~193 deg and looks right, so the beam travels toward ~283 deg and the sensor sits
+    # at ~103 deg. The published run passed 283 here, which mirrors LIA across slopes
+    # (sensor-facing slopes got the larger angle).
+    'sensor_azimuth_deg': 103.0,
+
+    # Layover/shadow mask: drop pixels whose local incidence angle is outside this range.
+    # ponytail: LIA band rule, not a true layover/shadow geometry model; swap for an RTC
+    # product (e.g. ASF HyP3 RTC layover-shadow mask) if steep-terrain artefacts remain.
+    'lia_min_deg': 20.0,
+    'lia_max_deg': 80.0,
 
     # Channel weights for combined z-score
     'w_vv': 0.45,
     'w_vh': 0.35,
     'w_ratio': 0.20,
+
+    # Persistence: a pixel only scores if combined z >= z_threshold in at least
+    # min_hits winter acquisitions. Debris persists across a 12-day revisit; a single
+    # noisy or wet-snow scene does not. Replaces the bare per-pixel max.
+    'z_threshold': 3.0,
+    'min_hits': 2,
+
+    # Static analysis mask. The published run applied slope and water masks by hand in
+    # ArcGIS Pro and no forest mask; these apply them in GEE before export.
+    'slope_min_deg': 20.0,
+    'slope_max_deg': 70.0,
+    'water_occurrence_max': 50,     # JRC GSW occurrence, percent
+    'mask_forest': True,            # ESA WorldCover v200 class 10 (tree cover)
 
     # Export settings
     'export_folder': 'avalanche_project',
@@ -59,40 +94,38 @@ dem = ee.Image('USGS/3DEP/10m').clip(aoi)
 slope_deg = ee.Terrain.slope(dem).rename('slope')
 aspect_deg = ee.Terrain.aspect(dem).rename('aspect')
 
-###### Local incidence angle from DEM 
+###### Local incidence angle from DEM + per-pixel S1 incidence angle
 # All math uses single-band images renamed to a common name to avoid
-# 
-_s = slope_deg.multiply(3.14159265 / 180).rename('x')     # slope in rad
-_a = aspect_deg.multiply(3.14159265 / 180).rename('x')    # aspect in rad
-_te = ee.Image.constant(PARAMS['ellipsoid_incidence_deg']).multiply(3.14159265 / 180).rename('x')
-_pa = ee.Image.constant(PARAMS['radar_look_azimuth_deg']).multiply(3.14159265 / 180).rename('x')
-##
-#equation with specal characters
-# cos(LIA) = cos(slope)*cos(θ_el) + sin(slope)*sin(θ_el)*cos(φ_radar - aspect)
-# With all bands named 'x', every arithmetic op matches
-cos_lia = (
-    _s.cos().multiply(_te.cos())
-    .add(
-        _s.sin().multiply(_te.sin()).multiply(
-            _pa.subtract(_a).cos()
-        )
-    )
-).clamp(-1, 1).rename('x')  # clamp to valid acos domain
+# band-name mismatches in GEE arithmetic.
+DEG = math.pi / 180
+_s = slope_deg.multiply(DEG).rename('x')     # slope in rad
+_a = aspect_deg.multiply(DEG).rename('x')    # aspect in rad
+_pa = ee.Image.constant(PARAMS['sensor_azimuth_deg']).multiply(DEG).rename('x')
 
-lia_deg = cos_lia.acos().multiply(180 / 3.14159265).rename('lia')
 
-#Terrain correction factor (dB) 
-# γ0 = σ0 − 10·log10(cos(LIA))
-# apply this as: corrected = sigma0_dB - correction_dB
-# Floor cos(LIA) at 0.05 to avoid log(0) in shadow zones.
-correction_db = cos_lia.max(0.05).log10().multiply(10).rename('correction')
+def local_incidence_deg(angle_deg):
+    """Local incidence angle (deg) from DEM slope/aspect and the S1 'angle' band.
 
-#  quick diagnostic on LIA 
-lia_sample = lia_deg.reduceRegion(
-    reducer=ee.Reducer.minMax(),
-    geometry=aoi, scale=500, maxPixels=1e6, bestEffort=True
-).getInfo()
-print(f"  LIA range: {lia_sample}")
+    cos(LIA) = cos(slope)*cos(θ) + sin(slope)*sin(θ)*cos(φ_sensor - aspect)
+    where θ is the ellipsoid incidence angle of this pixel in this scene.
+    """
+    te = angle_deg.multiply(DEG).rename('x')
+    cos_lia = (
+        _s.cos().multiply(te.cos())
+        .add(_s.sin().multiply(te.sin()).multiply(_pa.subtract(_a).cos()))
+    ).clamp(-1, 1).rename('x')  # clamp to valid acos domain
+    return cos_lia.acos().divide(DEG).rename('lia')
+
+
+#  Static analysis mask: slope range, permanent water, optional forest
+slope_ok = slope_deg.gte(PARAMS['slope_min_deg']).And(slope_deg.lte(PARAMS['slope_max_deg']))
+not_water = (ee.Image('JRC/GSW1_4/GlobalSurfaceWater').select('occurrence')
+             .unmask(0).lt(PARAMS['water_occurrence_max']))
+analysis_mask = slope_ok.And(not_water)
+if PARAMS['mask_forest']:
+    tree_cover = ee.ImageCollection('ESA/WorldCover/v200').first().select('Map').eq(10)
+    analysis_mask = analysis_mask.And(tree_cover.Not())
+analysis_mask = analysis_mask.rename('analysis_mask').clip(aoi)
 
 print(" Static layers built")
 
@@ -162,16 +195,19 @@ def lee_filter(image):
 
 
 def terrain_flatten(image):
-    """Apply gamma-nought terrain correction using DEM-derived LIA.
+    """Apply gamma-nought terrain correction and mask layover/shadow.
 
-    γ0_dB = σ0_dB − 10·log10(cos(LIA))
-
-    The correction_db image (single band 'correction') is subtracted
-    from each polarization band independently.
+    γ0_dB = σ0_dB − 10·log10(cos(LIA)), with LIA from this scene's 'angle' band.
+    Pixels with LIA outside [lia_min_deg, lia_max_deg] are masked, so they never
+    enter the baseline or the winter scores.
     """
+    lia = local_incidence_deg(image.select('angle'))
+    geom_ok = lia.gte(PARAMS['lia_min_deg']).And(lia.lte(PARAMS['lia_max_deg']))
+    # Floor cos(LIA) at 0.05 to avoid log(0); those pixels are masked anyway.
+    correction_db = lia.multiply(DEG).cos().max(0.05).log10().multiply(10)
     vv = image.select('VV').subtract(correction_db.rename('VV')).rename('VV')
     vh = image.select('VH').subtract(correction_db.rename('VH')).rename('VH')
-    return vv.addBands(vh).addBands(image.select('angle'))
+    return vv.addBands(vh).updateMask(geom_ok).addBands(image.select('angle'))
 
 
 def add_ratio(image):
@@ -248,20 +284,36 @@ def score_winter_image(image, baseline):
 
     For each band: z = (winter - baseline_median) / MAD
     Positive z --> backscatter INCREASED relative to summer.
+    The weighted combined z is computed per image, so all channels come from
+    the same acquisition.
     """
     bands = ['VV', 'VH', 'ratio']
     diff = image.select(bands).subtract(baseline['median'])
     z = diff.divide(baseline['mad'])
+    #  rename all channels to 'z' before arithmetic so ee.Image.add() matches bands
+    w_vv, w_vh, w_r = PARAMS['w_vv'], PARAMS['w_vh'], PARAMS['w_ratio']
+    combined_z = (
+        z.select('VV').rename('z').multiply(w_vv)
+        .add(z.select('VH').rename('z').multiply(w_vh))
+        .add(z.select('ratio').rename('z').multiply(w_r))
+    ).divide(w_vv + w_vh + w_r).rename('combined_z')
     # Also keep raw VV dB change for diagnostics
     vv_db = diff.select('VV').rename('VV_db_change')
-    return z.addBands(vv_db)
+    # Acquisition day of year, so the peak can be dated for a CAIC time-window join
+    doy = ee.Image.constant(image.date().getRelative('day', 'year')).add(1).toFloat().rename('doy')
+    return z.addBands(combined_z).addBands(vv_db).addBands(doy)
 
 
 def compute_anomaly(winter_start, winter_end, baseline, label):
-    """Compute per-pixel max anomaly across all winter images.
+    """Compute the persistence-gated anomaly across all winter images.
 
     Returns a multi-band image with:
-      VV_z, VH_z, ratio_z, combined_z, VV_db_max
+      combined_z      peak combined z, set to 0 where fewer than min_hits
+                      acquisitions reach z_threshold (use this for detection)
+      n_hits          number of acquisitions with combined z >= z_threshold
+      peak_doy        day of year (1 = Jan 1) of the acquisition with the peak combined z
+      combined_z_max  ungated peak combined z (the old max-z behaviour)
+      VV_z, VH_z, ratio_z, VV_db_max   per-channel peaks, diagnostics only
     """
     col = load_s1(winter_start, winter_end).map(preprocess)
 
@@ -274,25 +326,21 @@ def compute_anomaly(winter_start, winter_end, baseline, label):
 
     z_col = col.map(lambda img: score_winter_image(img, baseline))
 
-    # Per-pixel MAX z across winter stack (captures peak debris signal)
+    # Per-channel peaks, kept for diagnostics
     max_vv_z = z_col.select('VV').max().rename('VV_z')
     max_vh_z = z_col.select('VH').max().rename('VH_z')
     max_ratio_z = z_col.select('ratio').max().rename('ratio_z')
     max_vv_db = z_col.select('VV_db_change').max().rename('VV_db_max')
 
-    #  Combined z-score (weighted average of channels) 
-    #     ######  rename all channels to 'z' before arithmetic so
-    # ee.Image.add() matches bands correctly.
-    w_vv = PARAMS['w_vv']
-    w_vh = PARAMS['w_vh']
-    w_r = PARAMS['w_ratio']
-    w_total = w_vv + w_vh + w_r
-
-    combined_z = (
-        max_vv_z.rename('z').multiply(w_vv)
-        .add(max_vh_z.rename('z').multiply(w_vh))
-        .add(max_ratio_z.rename('z').multiply(w_r))
-    ).divide(w_total).rename('combined_z')
+    #  Persistence: count acquisitions above threshold; gate the peak on it
+    combined_z_max = z_col.select('combined_z').max().rename('combined_z_max')
+    n_hits = (z_col.select('combined_z')
+              .map(lambda img: img.gte(PARAMS['z_threshold']))
+              .sum().rename('n_hits'))
+    combined_z = (combined_z_max
+                  .where(n_hits.lt(PARAMS['min_hits']), 0)
+                  .rename('combined_z'))
+    peak_doy = z_col.select(['combined_z', 'doy']).qualityMosaic('combined_z').select('doy').rename('peak_doy')
 
     # test sample anomaly values
     sample = combined_z.reduceRegion(
@@ -307,14 +355,17 @@ def compute_anomaly(winter_start, winter_end, baseline, label):
     ).getInfo()
     print(f"  {label} VV dB change percentiles: {vv_db_sample}")
 
-    # Stack all channels into one multi-band image for export
+    # Stack all channels into one multi-band image for export, inside the analysis mask
     result = (combined_z
+              .addBands(n_hits)
+              .addBands(peak_doy)
+              .addBands(combined_z_max)
               .addBands(max_vv_z)
               .addBands(max_vh_z)
               .addBands(max_ratio_z)
               .addBands(max_vv_db))
 
-    return result
+    return result.updateMask(analysis_mask)
 
 
 print(" Anomaly scoring defined")
@@ -352,7 +403,7 @@ for (label, s_start, s_end, w_start, w_end) in PARAMS['seasons']:
     # (a) Full anomaly stack (combined_z + VV_z + VH_z + ratio_z + VV_db_max)
     task_anom = ee.batch.Export.image.toDrive(
         image=anomaly.toFloat().clip(aoi),
-        description=f'anomaly_{label}_v2',
+        description=f'anomaly_{label}_v3',
         folder=PARAMS['export_folder'],
         region=aoi,
         scale=PARAMS['export_scale_m'],
@@ -362,12 +413,12 @@ for (label, s_start, s_end, w_start, w_end) in PARAMS['seasons']:
         formatOptions={'cloudOptimized': True},
     )
     task_anom.start()
-    export_tasks.append(f'anomaly_{label}_v2.tif')
+    export_tasks.append(f'anomaly_{label}_v3.tif')
 
     # (b) Baseline median (VV + VH + ratio)
     task_base = ee.batch.Export.image.toDrive(
         image=baseline['median'].toFloat().clip(aoi),
-        description=f'baseline_{label}_v2',
+        description=f'baseline_{label}_v3',
         folder=PARAMS['export_folder'],
         region=aoi,
         scale=PARAMS['export_scale_m'],
@@ -377,12 +428,12 @@ for (label, s_start, s_end, w_start, w_end) in PARAMS['seasons']:
         formatOptions={'cloudOptimized': True},
     )
     task_base.start()
-    export_tasks.append(f'baseline_{label}_v2.tif')
+    export_tasks.append(f'baseline_{label}_v3.tif')
 
     # (c) Baseline MADnoise floor)
     task_mad = ee.batch.Export.image.toDrive(
         image=baseline['mad'].toFloat().clip(aoi),
-        description=f'mad_{label}_v2',
+        description=f'mad_{label}_v3',
         folder=PARAMS['export_folder'],
         region=aoi,
         scale=PARAMS['export_scale_m'],
@@ -392,7 +443,7 @@ for (label, s_start, s_end, w_start, w_end) in PARAMS['seasons']:
         formatOptions={'cloudOptimized': True},
     )
     task_mad.start()
-    export_tasks.append(f'mad_{label}_v2.tif')
+    export_tasks.append(f'mad_{label}_v3.tif')
 
     print(f"  --> {label}: 3 exports submitted")
 
@@ -409,12 +460,16 @@ cross_max = ee.ImageCollection(all_combined_z).max().rename('max_combined_z')
 #  compute mean across seasonshotspot "persistence" indicator
 cross_mean = ee.ImageCollection(all_combined_z).mean().rename('mean_combined_z')
 
-# Stack both into one export
-cross_stack = cross_max.addBands(cross_mean)
+#  number of winters with a persistent detection: the direct "lit up in 2+ winters" layer
+n_seasons = (ee.ImageCollection([cz.gte(PARAMS['z_threshold']) for cz in all_combined_z])
+             .sum().rename('n_seasons'))
+
+# Stack into one export
+cross_stack = cross_max.addBands(cross_mean).addBands(n_seasons)
 
 task_cross = ee.batch.Export.image.toDrive(
     image=cross_stack.toFloat().clip(aoi),
-    description='cross_season_hotspot_v2',
+    description='cross_season_hotspot_v3',
     folder=PARAMS['export_folder'],
     region=aoi,
     scale=PARAMS['export_scale_m'],
@@ -424,19 +479,31 @@ task_cross = ee.batch.Export.image.toDrive(
     formatOptions={'cloudOptimized': True},
 )
 task_cross.start()
-export_tasks.append('cross_season_hotspot_v2.tif')
+export_tasks.append('cross_season_hotspot_v3.tif')
 
-#  Export analysis mask and terrain for reference 
+#  Export analysis mask and terrain for reference
+# Reference LIA from the mean incidence angle of the first winter's scenes.
+# Sanity check for the sensor_azimuth_deg fix: on this descending geometry LIA
+# should be LOWER on east-facing slopes than on west-facing ones.
+_, _, _, ref_start, ref_end = PARAMS['seasons'][0]
+ref_lia = local_incidence_deg(load_s1(ref_start, ref_end).select('angle').mean())
+lia_sample = ref_lia.reduceRegion(
+    reducer=ee.Reducer.minMax(),
+    geometry=aoi, scale=500, maxPixels=1e6, bestEffort=True
+).getInfo()
+print(f"  Reference LIA range: {lia_sample}")
+
 terrain_stack = (
     dem.rename('elevation')
     .addBands(slope_deg)
     .addBands(aspect_deg)
-    .addBands(lia_deg)
+    .addBands(ref_lia)
+    .addBands(analysis_mask)
 )
 
 task_terrain = ee.batch.Export.image.toDrive(
     image=terrain_stack.toFloat().clip(aoi),
-    description='terrain_reference_v2',
+    description='terrain_reference_v3',
     folder=PARAMS['export_folder'],
     region=aoi,
     scale=PARAMS['export_scale_m'],
@@ -446,7 +513,7 @@ task_terrain = ee.batch.Export.image.toDrive(
     formatOptions={'cloudOptimized': True},
 )
 task_terrain.start()
-export_tasks.append('terrain_reference_v2.tif')
+export_tasks.append('terrain_reference_v3.tif')
 
 print("  --> Cross-season + terrain exports submitted")
 
@@ -471,19 +538,20 @@ for i, name in enumerate(export_tasks, 1):
     print(f"    {i:2d}. {name}")
 print()
 print("  Per-season files (×3):")
-print("    anomaly_{season}_v2.tif   5-band: combined_z, VV_z, VH_z, ratio_z, VV_db_max")
-print("    baseline_{season}_v2.tif   3-band: VV, VH, ratio (summer median)")
-print("    mad_{season}_v2.tif   3-band: VV, VH, ratio (summer MAD)")
+print("    anomaly_{season}_v3.tif   8-band: combined_z (persistence-gated), n_hits, peak_doy,")
+print("                              combined_z_max, VV_z, VH_z, ratio_z, VV_db_max")
+print("    baseline_{season}_v3.tif   3-band: VV, VH, ratio (summer median)")
+print("    mad_{season}_v3.tif   3-band: VV, VH, ratio (summer MAD)")
 print()
 print("  Cross-season files:")
-print("    cross_season_hotspot_v2.tif   2-band: max_combined_z, mean_combined_z")
-print("    terrain_reference_v2.tif   4-band: elevation, slope, aspect, lia")
+print("    cross_season_hotspot_v3.tif   3-band: max_combined_z, mean_combined_z, n_seasons")
+print("    terrain_reference_v3.tif   5-band: elevation, slope, aspect, lia, analysis_mask")
 print()
-print("  In ArcGIS Pro:")
-print("    - combined_z > ~2.5 are candidate detections")
+print("  Next (manual, ArcGIS Pro):")
+print(f"    - combined_z >= {PARAMS['z_threshold']} are candidates (already persistence-gated")
+print("      and masked for slope, water, forest and layover/shadow)")
 print("    - VV_db_max > ~1.0 dB confirms physical backscatter increase")
-print("    - Use terrain_reference to mask slope < 25° or > 60°")
-print("    - Cross-season max_combined_z shows persistent hotspots")
+print("    - n_seasons >= 2 is the cross-season persistence layer")
 print()
 print("  Monitor: ee.batch.Task.list()")
 print(f"{'='*60}")
